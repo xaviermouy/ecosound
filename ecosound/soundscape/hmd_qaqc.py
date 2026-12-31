@@ -1061,8 +1061,8 @@ class HMDQualityChecker:
         band_ts, times = self._minute_grid()
         found, lock = _find_flow_noise(band_ts, self.band_centers)
         if found and lock < 6.9:
-            print(f"  {len(found)} low-frequency events do not follow the "
-                  f"tide -- not flagged")
+            print(f"  {len(found)} low-frequency events, too few or not "
+                  f"following the tide -- not flagged")
             return
         for start, stop, rise, last_band in found:
             self.events.append(_QCEvent(
