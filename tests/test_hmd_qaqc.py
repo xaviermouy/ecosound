@@ -144,3 +144,15 @@ def test_measurement_round_trip(tmp_path):
     assert row["label_class"] == "QCEvent"
     assert str(row["label_subclass"]) == "4"
     assert row["frequency_max"] > row["frequency_min"]
+
+
+def test_clean_deployment_exports_empty_file(tmp_path):
+    qc = run_qc(make_psd())
+    path = str(tmp_path / "qc.nc")
+    qc.summary()
+    qc.to_measurement().to_netcdf(path)
+    loaded = Measurement()
+    loaded.from_netcdf(path)
+    assert len(loaded.data) == 0
+    qc.plot_overview(save_path=str(tmp_path / "qc.png"))
+    assert (tmp_path / "qc.png").exists()

@@ -8,12 +8,12 @@ Hybrid Millidecade (HMD) passive acoustic data using
 Overview
 --------
 
-The QA/QC system runs six configurable tests on HMD spectral data and
+The QA/QC system runs configurable tests on HMD spectral data and
 outputs the detected issues as ecosound
 :class:`~ecosound.core.measurement.Measurement` objects with QARTOD-style
 quality flags.
 
-The six detection tiers are:
+The tests are:
 
 +------+-------------------+-------------------------------------------+--------+
 | Tier | Name              | What it detects                           | Flag   |
@@ -26,10 +26,24 @@ The six detection tiers are:
 +------+-------------------+-------------------------------------------+--------+
 | T3   | Spectral (PCA)    | Unusual spectral shapes                   | 3 Susp |
 +------+-------------------+-------------------------------------------+--------+
-| T4   | Tidal (optional)  | Flow-noise correlated with tide           | 3 Susp |
+| T4   | Tidal flow noise  | Low-frequency noise that follows the tide | 3 Susp |
 +------+-------------------+-------------------------------------------+--------+
 | T5   | Level shift       | Sustained calibration drift (PELT)        | 3 Susp |
 +------+-------------------+-------------------------------------------+--------+
+| T6   | Rolling variance  | Flat periods in single bands              | 4 Fail |
++------+-------------------+-------------------------------------------+--------+
+| T7   | Electronic noise  | Raised noise floor at 10 Hz and 20 kHz    | 4 Fail |
++------+-------------------+-------------------------------------------+--------+
+
+T5 and T6 are off by default.  T5 flags most of a typical deployment, because
+natural changes in ambient level look like level shifts.
+
+T4 and T7 need no tuning between sites: they compare each deployment with its
+own quietest periods.  Two limits follow from that:
+
+* Noise that is present during the whole deployment is not found.
+* T4 reports nothing unless at least 10 events reach 100 Hz and follow the
+  12.4 h or 6.2 h tidal cycle, so it needs records of several days.
 
 
 Loading HMD data
@@ -171,13 +185,14 @@ The level-shift detector (T5) can be tuned independently:
 | 3                             |  4.0 dB            |
 +-------------------------------+--------------------+
 
-Example -- sensitive flat-line detection with permissive level-shift:
+Example -- add a permissive level-shift test:
 
 .. code-block:: python
 
    qc = HMDQualityChecker(
        hmd,
        sensitivity=2,
+       run_t5=True,
        level_shift_sensitivity=1,
    )
    qc.run()
@@ -195,9 +210,10 @@ Each test can be toggled individually:
        run_t0=True,
        run_t1=True,
        run_t2=True,
-       run_t3=False,            # skip PCA test
-       detect_tidal_noise=True,  # enable tidal (off by default)
-       run_t5=True,
+       run_t3=False,              # skip PCA test
+       detect_tidal_noise=False,  # skip tidal flow noise (T4)
+       run_t5=True,               # add level shift (off by default)
+       run_t7=True,               # electronic noise
    )
    qc.run()
 
@@ -232,7 +248,7 @@ QARTOD flag reference
 +------+------------------+------------------------------+
 | 3    | Suspect          | T3, T4, T5                   |
 +------+------------------+------------------------------+
-| 4    | Fail             | T0, T1, T2                   |
+| 4    | Fail             | T0, T1, T2, T6, T7           |
 +------+------------------+------------------------------+
 | 9    | Missing          | T1 (data gaps)               |
 +------+------------------+------------------------------+
@@ -251,13 +267,7 @@ Complete QA/QC workflow
    hmd.load_nc_files(r"C:\data\deployment_01\nc")
 
    # 2. Run QA/QC
-   qc = HMDQualityChecker(
-       hmd,
-       sensitivity=2,
-       level_shift_sensitivity=1,
-       min_event_duration_min=60,
-       detect_tidal_noise=True,
-   )
+   qc = HMDQualityChecker(hmd)
    qc.run()
 
    # 3. Review results
