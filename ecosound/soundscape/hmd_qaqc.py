@@ -296,7 +296,7 @@ def _find_flow_noise(band_ts, band_centers, min_rise_db=30.0,
     which the level below about 17 Hz is ``min_rise_db`` above the quiet level
     (10th percentile) of the deployment.  Recording pauses of up to
     ``max_gap_min`` are bridged.  Its upper frequency is the highest band, going
-    up without interruption, that is raised by ``band_rise_db`` relative to
+    up without interruption from 40 Hz or lower, that is raised by ``band_rise_db`` relative to
     the 12 hours before and after.  Events that stay below ``min_reach_hz`` are
     dropped.  Nothing is reported unless event times follow the tide.
 
@@ -336,9 +336,15 @@ def _find_flow_noise(band_ts, band_centers, min_rise_db=30.0,
             around = np.flatnonzero(valid & ~noisy)
         raised = (np.nanmedian(band_ts[a:b], axis=0)
                   - np.nanmedian(band_ts[around], axis=0)) > band_rise_db
-        n_up = len(raised) if raised.all() else int(np.argmin(raised))
-        if n_up and band_centers[n_up - 1] >= min_reach_hz:
-            events.append((a, b, rise, n_up - 1))
+        # In rough weather the lowest bands may stand out less than the next
+        # ones, so the raised range may start anywhere up to 40 Hz
+        first = int(np.argmax(raised))
+        if not raised[first] or band_centers[first] > 40:
+            continue
+        above = np.flatnonzero(~raised[first:])
+        last = first + int(above[0]) - 1 if len(above) else len(raised) - 1
+        if band_centers[last] >= min_reach_hz:
+            events.append((a, b, rise, last))
 
     return events, _tidal_lock([(a + b) / 2 / 60 for a, b, _, _ in events])
 
@@ -1616,6 +1622,8 @@ class HMDQualityChecker:
         ax.set_title("Event Timeline by Test")
         ax.set_ylabel("Test")
 
+        axes[2].set_xlim(pd.Timestamp(self.times[0]),
+                         pd.Timestamp(self.times[-1]))
         axes[2].xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
         axes[2].xaxis.set_major_locator(mdates.WeekdayLocator(interval=1))
         fig.autofmt_xdate()

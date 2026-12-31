@@ -103,6 +103,17 @@ def test_tidal_flow_noise_is_found():
                for e in qc.events)
 
 
+def test_tidal_noise_on_a_raised_background_is_found():
+    # Neighbouring hours are loud at 10-13 Hz, so only higher bands stand out
+    psd, centres = add_flow(make_psd(), 6.21)
+    psd[9000:14000, FREQS < 13] = np.clip(
+        psd[9000:14000, FREQS < 13], 118, 125)
+    qc = run_qc(psd, run_t2=False, run_t3=False)
+    spans = [minutes(e) for e in qc.events]
+    late = [c for c in centres if 9100 < c < 13900]
+    assert np.mean([any(a <= c <= b for a, b in spans) for c in late]) > 0.9
+
+
 def test_low_reaching_tidal_noise_is_optional():
     psd = make_psd()
     low = np.zeros((N, len(FREQS)), dtype=bool)
