@@ -45,6 +45,9 @@ own quietest periods.  Two limits follow from that:
 * T4 reports nothing unless at least 10 events reach 100 Hz and follow the
   12.4 h or 6.2 h tidal cycle, so it needs records of several days.
 
+To also flag weaker tidal noise that stays below 100 Hz, lower
+``tidal_min_reach_hz`` (``--tidal-min-reach`` on the command line).
+
 
 Loading HMD data
 ----------------

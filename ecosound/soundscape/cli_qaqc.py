@@ -54,6 +54,10 @@ def qaqc():
 @click.option("--no-t3", is_flag=True, help="Disable T3 PCA spectral check.")
 @click.option("--tidal/--no-tidal", default=True, show_default=True,
               help="T4 tidal flow-noise detection.")
+@click.option("--tidal-min-reach", type=float, default=100.0,
+              show_default=True,
+              help="Ignore tidal noise that stays below this frequency (Hz). "
+                   "Use 0 to flag all of it.")
 @click.option("--t5/--no-t5", "t5", default=False, show_default=True,
               help="T5 level-shift check.")
 @click.option("--no-t7", is_flag=True,
@@ -68,7 +72,8 @@ def qaqc():
 @click.option("--dask/--no-dask", default=False, show_default=True,
               help="Use Dask for lazy loading of HMD data.")
 def run(hmd_folder, output_dir, sensitivity, ls_sensitivity, min_duration,
-        rolling_window, no_t0, no_t1, no_t2, no_t3, tidal, t5, no_t7,
+        rolling_window, no_t0, no_t1, no_t2, no_t3, tidal, tidal_min_reach,
+        t5, no_t7,
         db_range, no_plot, export_csv, dask):
     """Run QA/QC on a folder of HMD NetCDF files.
 
@@ -112,6 +117,7 @@ def run(hmd_folder, output_dir, sensitivity, ls_sensitivity, min_duration,
         run_t2=not no_t2,
         run_t3=not no_t3,
         detect_tidal_noise=tidal,
+        tidal_min_reach_hz=tidal_min_reach,
         run_t5=t5,
         run_t7=not no_t7,
     )

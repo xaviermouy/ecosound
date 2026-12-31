@@ -103,6 +103,19 @@ def test_tidal_flow_noise_is_found():
                for e in qc.events)
 
 
+def test_low_reaching_tidal_noise_is_optional():
+    psd = make_psd()
+    low = np.zeros((N, len(FREQS)), dtype=bool)
+    for c in np.arange(200, N - 200, 6.21 * 60).astype(int):
+        low[c - 50:c + 50, FREQS < 40] = True
+    psd = np.where(low, psd + 40, psd)
+    options = dict(run_t2=False, run_t3=False)
+    assert run_qc(psd, **options).events == []
+    events = run_qc(psd, tidal_min_reach_hz=0, **options).events
+    assert len(events) > 30
+    assert all(e.freq_max_hz < 60 for e in events)
+
+
 def test_flow_like_noise_unrelated_to_tide_is_ignored():
     psd, _ = add_flow(make_psd(), 6.21, np.random.default_rng(3))
     qc = run_qc(psd, run_t2=False, run_t3=False)

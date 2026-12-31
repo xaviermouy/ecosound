@@ -459,6 +459,9 @@ class HMDQualityChecker:
         Enable T3 PCA spectral anomaly detection.  Default True.
     detect_tidal_noise : bool
         Enable T4 tidal flow noise detection.  Default True.
+    tidal_min_reach_hz : float
+        T4 ignores flow noise that stays below this frequency.  Default 100.
+        Lower it (0 for no limit) to also flag weak flow noise.
     run_t5 : bool
         Enable T5 level-shift detection.  Default False, because natural
         changes in ambient level trigger it in most deployments.
@@ -520,6 +523,7 @@ class HMDQualityChecker:
         run_t2: bool = True,
         run_t3: bool = True,
         detect_tidal_noise: bool = True,
+        tidal_min_reach_hz: float = 100.0,
         run_t5: bool = False,
         run_t6: bool = False,
         run_t7: bool = True,
@@ -545,6 +549,7 @@ class HMDQualityChecker:
         self.run_t2 = run_t2
         self.run_t3 = run_t3
         self.detect_tidal_noise = detect_tidal_noise
+        self.tidal_min_reach_hz = tidal_min_reach_hz
         self.run_t5 = run_t5
         self.run_t6 = run_t6
         self.run_t7 = run_t7
@@ -1049,7 +1054,8 @@ class HMDQualityChecker:
         """Detect tidal flow noise.
 
         Finds periods in which very low frequencies are far above the quiet
-        level of the deployment and the noise reaches at least 100 Hz.  They
+        level of the deployment and the noise reaches at least
+        ``tidal_min_reach_hz``.  They
         are reported only if their timing follows the 12.4 h or 6.2 h tidal
         cycle.  Needs no coordinates and no internet connection.  See
         :func:`_find_flow_noise`.  Produces QARTOD flag 3 (Suspect).
@@ -1059,7 +1065,8 @@ class HMDQualityChecker:
         print("-" * 60)
 
         band_ts, times = self._minute_grid()
-        found, lock = _find_flow_noise(band_ts, self.band_centers)
+        found, lock = _find_flow_noise(
+            band_ts, self.band_centers, min_reach_hz=self.tidal_min_reach_hz)
         if found and lock < 6.9:
             print(f"  {len(found)} low-frequency events, too few or not "
                   f"following the tide -- not flagged")
@@ -1545,8 +1552,18 @@ class HMDQualityChecker:
 
         # Panel 1: LTSA
         ax = axes[0]
-        t_edges = mdates.date2num(pd.to_datetime(self.times))
-        im = ax.pcolormesh(t_edges, self.freqs, self.psd.T,
+        # Average long records in time: the figure is under 3000 pixels wide
+        # and drawing every minute can take several GB of memory
+        step = int(np.ceil(len(self.times) / 3000))
+        starts = np.arange(0, len(self.times), step)
+        psd = self.psd
+        if step > 1:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", category=RuntimeWarning)
+                psd = np.array([np.nanmedian(self.psd[i:i + step], axis=0)
+                                for i in starts])
+        t_edges = mdates.date2num(pd.to_datetime(self.times[starts]))
+        im = ax.pcolormesh(t_edges, self.freqs, psd.T,
                            vmin=db_range[0], vmax=db_range[1],
                            cmap="viridis", shading="auto", rasterized=True)
         ax.set_yscale("log")
