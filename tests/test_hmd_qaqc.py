@@ -1,4 +1,5 @@
 """Tests of the HMD QA/QC module on synthetic decidecade-like spectra."""
+import inspect
 from types import SimpleNamespace
 
 import fsspec
@@ -13,6 +14,7 @@ matplotlib.use("Agg")
 
 from ecosound.core.measurement import Measurement
 from ecosound.soundscape.cli_qaqc import qaqc
+from ecosound.soundscape.hmd import HMD
 from ecosound.soundscape.hmd_qaqc import (
     HMDQualityChecker, _QCEvent, _merge_nearby_events)
 
@@ -302,3 +304,28 @@ def test_command_line_reads_urls(tmp_path):
         fs.rm("/bucket", recursive=True)
     assert result.exit_code == 0, result.output
     assert (tmp_path / "out" / "qc_merged.nc").exists()
+
+
+def test_more_files_than_xarray_keeps_open(tmp_path):
+    ds = make_ds(make_psd())
+    for i in range(40):
+        ds.isel(time=slice(i * 100, (i + 1) * 100)).to_netcdf(
+            tmp_path / f"{i:03d}.nc", engine="h5netcdf")
+    with xr.set_options(file_cache_maxsize=2):
+        hmd = HMD(use_dask=False, use_processes=True)
+        hmd.load_nc_files(str(tmp_path))
+        values = hmd.ds.psd.values
+    assert np.array_equal(values, ds.psd.values[:4000])
+
+
+def test_all_settings_are_saved(tmp_path):
+    path = str(tmp_path / "qc.nc")
+    qc = run_qc(add_electronic(make_psd(), 5000, 9000), tidal_min_reach_hz=50,
+                run_t3=False)
+    qc.to_measurement().to_netcdf(path)
+    saved = Measurement()
+    saved.from_netcdf(path)
+    settings = saved.metadata["measurements_parameters"].iloc[0]
+    public = set(inspect.signature(HMDQualityChecker).parameters) - {"hmd"}
+    assert public <= set(settings)
+    assert settings["tidal_min_reach_hz"] == 50 and not settings["run_t3"]
