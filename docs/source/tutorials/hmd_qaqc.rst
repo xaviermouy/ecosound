@@ -39,14 +39,20 @@ T5 and T6 are off by default.  T5 flags most of a typical deployment, because
 natural changes in ambient level look like level shifts.
 
 T4 and T7 need no tuning between sites: they compare each deployment with its
-own quietest periods.  Two limits follow from that:
+own quietest periods.  Some limits follow from that:
 
+* Run one deployment at a time.
 * Noise that is present during the whole deployment is not found.
+* T7 misses electronic noise in recordings that are on for less than half of
+  the time, such as 10 minutes every 30 minutes.
 * T4 reports nothing unless at least 10 events reach 100 Hz and follow the
   12.4 h or 6.2 h tidal cycle, so it needs records of several days.
 
 To also flag weaker tidal noise that stays below 100 Hz, lower
 ``tidal_min_reach_hz`` (``--tidal-min-reach`` on the command line).
+
+The tests expect one spectrum per minute and the full frequency range.  With a
+narrow ``freq_range``, T7 is skipped and the other tests are less reliable.
 
 
 Loading HMD data
@@ -60,6 +66,20 @@ Start by loading data with the :class:`~ecosound.soundscape.hmd.HMD` class:
 
    hmd = HMD(use_dask=False)
    hmd.load_nc_files(r"C:\data\deployment_01\nc")
+
+Files can also be read from an S3 bucket.  Credentials come from the usual AWS
+environment variables, files or role:
+
+.. code-block:: python
+
+   hmd.load_nc_files("s3://my-bucket/deployment_01/nc")
+
+   # Public bucket, without credentials
+   hmd.load_nc_files("s3://my-bucket/deployment_01/nc",
+                     storage_options={"anon": True})
+
+All data are loaded in memory for the tests.  Allow about four times the size
+of the uncompressed spectra.
 
 
 Basic QA/QC run
@@ -77,24 +97,30 @@ Create a checker, run all tests, and view the summary:
 
 Sample output::
 
+   ======================================================================
    QA/QC Summary
    ======================================================================
-   Per-test detections: 39
-   test_name
-   tidal_flow_noise    36
-   zero_effort          3
 
-   Merged events: 18
+   Per-test detections: 3
+   test_name
+   electronic_noise    1
+   pca_spectral        1
+   zero_effort         1
+
+   Merged events: 3
 
    By issue type:
    issue_type
-   flow_noise              15
-   flow_noise + no_data     2
-   no_data                  1
+   electronic_noise    1
+   no_data             1
+   spectral_anomaly    1
 
    By flag:
-     3 (Suspect): 15
-     4 (Fail): 3
+     3 (Suspect): 1
+     4 (Fail): 2
+
+   Time range: 2024-01-01 00:00:00 -> 2024-01-12 14:58:00
+   Total flagged time: 4665 min (21.6% of record)
 
 
 Exporting results
@@ -158,6 +184,24 @@ The figure shows:
    red = Fail, gray = Missing).
 2. **Decidecade band time series** (selection of 6 bands).
 3. **Per-test event timeline** colored by flag.
+
+
+Command line
+------------
+
+The same checks can be run without writing Python:
+
+.. code-block:: bash
+
+   ecosound qaqc run ./nc_files -o ./results
+   ecosound qaqc run s3://my-bucket/deployment_01/nc -o ./results
+
+   # Draw saved events, alone or on the spectrogram of the HMD files
+   ecosound qaqc plot ./results/qc_merged.nc -o events.png
+   ecosound qaqc plot ./results/qc_merged.nc --hmd ./nc_files -o events.png
+
+Add ``--anon`` for a public bucket.  See ``ecosound qaqc run --help`` for all
+options.
 
 
 Tuning sensitivity

@@ -21,7 +21,6 @@ Usage
 from __future__ import annotations
 
 import os
-import sys
 
 import click
 
@@ -31,11 +30,33 @@ def qaqc():
     """HMD QA/QC -- automated quality control for HMD spectral data."""
 
 
+def _check_folder(ctx, param, value):
+    """Accept an existing local folder or a URL such as s3://bucket/folder."""
+    if value is None or "://" in value:
+        return value
+    return click.Path(exists=True, file_okay=False).convert(value, param, ctx)
+
+
+def _load_hmd(folder, anon, dask):
+    from ecosound.soundscape.hmd import HMD
+
+    click.echo(f"Loading HMD data from: {folder}")
+    hmd = HMD(use_dask=dask)
+    try:
+        hmd.load_nc_files(folder, storage_options={"anon": True} if anon else None)
+    except FileNotFoundError as e:
+        raise click.ClickException(str(e))
+    return hmd
+
+
 @qaqc.command()
-@click.argument("hmd_folder", type=click.Path(exists=True, file_okay=False))
+@click.argument("hmd_folder", callback=_check_folder)
 @click.option("-o", "--output", "output_dir", default=None,
               type=click.Path(file_okay=False),
-              help="Output directory for results. Defaults to HMD_FOLDER.")
+              help="Output directory for results. Defaults to HMD_FOLDER; "
+                   "required when HMD_FOLDER is a URL.")
+@click.option("--anon", is_flag=True,
+              help="Read a public S3 bucket without credentials.")
 @click.option("-s", "--sensitivity", default=2, type=click.IntRange(1, 3),
               show_default=True,
               help="Global sensitivity (1=permissive, 2=balanced, 3=strict).")
@@ -71,13 +92,15 @@ def qaqc():
               help="Also export results as CSV (in addition to NetCDF).")
 @click.option("--dask/--no-dask", default=False, show_default=True,
               help="Use Dask for lazy loading of HMD data.")
-def run(hmd_folder, output_dir, sensitivity, ls_sensitivity, min_duration,
+def run(hmd_folder, output_dir, anon, sensitivity, ls_sensitivity, min_duration,
         rolling_window, no_t0, no_t1, no_t2, no_t3, tidal, tidal_min_reach,
         t5, no_t7,
         db_range, no_plot, export_csv, dask):
     """Run QA/QC on a folder of HMD NetCDF files.
 
-    HMD_FOLDER is the path to the directory containing the HMD .nc files.
+    HMD_FOLDER is the directory containing the HMD .nc files of one
+    deployment, or its URL, such as s3://bucket/deploy_01/nc. S3 credentials
+    are read from the usual AWS environment variables, files or role.
 
     Outputs are written to OUTPUT_DIR (or HMD_FOLDER if not specified):
       - qc_merged.nc       merged events (Measurement NetCDF)
@@ -90,9 +113,12 @@ def run(hmd_folder, output_dir, sensitivity, ls_sensitivity, min_duration,
       ecosound qaqc run C:\\data\\deploy_01\\nc
       ecosound qaqc run ./nc_files -s 3 --t5 -o ./results
       ecosound qaqc run ./nc_files --no-t3 --no-tidal --csv
+      ecosound qaqc run s3://bucket/deploy_01/nc -o ./results
     """
+    if output_dir is None and "://" in hmd_folder:
+        raise click.UsageError("Use -o to give a local folder for the results.")
+
     # Imports are deferred so --help is fast even without heavy dependencies
-    from ecosound.soundscape.hmd import HMD
     from ecosound.soundscape.hmd_qaqc import HMDQualityChecker
 
     # Resolve output directory
@@ -101,9 +127,7 @@ def run(hmd_folder, output_dir, sensitivity, ls_sensitivity, min_duration,
     os.makedirs(output_dir, exist_ok=True)
 
     # Load HMD data
-    click.echo(f"Loading HMD data from: {hmd_folder}")
-    hmd = HMD(use_dask=dask)
-    hmd.load_nc_files(hmd_folder)
+    hmd = _load_hmd(hmd_folder, anon, dask)
 
     # Run QA/QC
     qc = HMDQualityChecker(
@@ -173,11 +197,16 @@ def _save_summary(qc, path):
 @click.argument("nc_file", type=click.Path(exists=True, dir_okay=False))
 @click.option("--db-range", nargs=2, type=float, default=(30, 115),
               show_default=True,
-              help="dB colour range for the LTSA (min max).")
+              help="dB colour range of the spectrogram drawn with --hmd.")
+@click.option("--hmd", "hmd_folder", default=None, callback=_check_folder,
+              help="Folder or URL of the HMD files, to draw the events on "
+                   "their spectrogram.")
+@click.option("--anon", is_flag=True,
+              help="Read a public S3 bucket without credentials.")
 @click.option("-o", "--output", "save_path", default=None,
               type=click.Path(dir_okay=False),
               help="Save figure to this path instead of displaying.")
-def plot(nc_file, db_range, save_path):
+def plot(nc_file, db_range, hmd_folder, anon, save_path):
     """Plot a previously-saved QC Measurement NetCDF file.
 
     NC_FILE is the path to a qc_merged.nc or qc_per_test.nc file
@@ -187,6 +216,7 @@ def plot(nc_file, db_range, save_path):
     Examples:
       ecosound qaqc plot qc_merged.nc
       ecosound qaqc plot qc_merged.nc -o overview.png
+      ecosound qaqc plot qc_merged.nc --hmd ./nc_files -o overview.png
     """
     from ecosound.core.measurement import Measurement
 
@@ -212,5 +242,15 @@ def plot(nc_file, db_range, save_path):
         click.echo("\nBy issue type:")
         click.echo(df.groupby("issue_type").size().to_string())
 
-    click.echo(f"\nUse the ecosound Python API for full plotting capabilities.")
-    click.echo(f"See: qc.plot_overview() after loading with HMDQualityChecker.")
+    import matplotlib
+    if save_path:
+        matplotlib.use("Agg")
+    elif matplotlib.get_backend().lower() == "agg":
+        raise click.UsageError(
+            "No display found. Use -o to save the figure to a file.")
+    from ecosound.soundscape.hmd_qaqc import _plot_saved_events
+
+    hmd = _load_hmd(hmd_folder, anon, False) if hmd_folder else None
+    _plot_saved_events(df, save_path, hmd, db_range)
+    if save_path:
+        click.echo(f"Figure saved to: {save_path}")

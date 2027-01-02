@@ -239,6 +239,9 @@ class Annotation:
         # check that there are not uuid duplicates
         idx = self.data.duplicated(subset=["uuid"])
         dup_idxs = idx[idx == True].index
+        if len(dup_idxs) > 0:
+            # An empty uuid column is numeric and can't hold text
+            self.data["uuid"] = self.data["uuid"].astype(object)
         for dup_idx in dup_idxs:
             self.data.loc[dup_idx, "uuid"] = str(uuid.uuid4())
         if len(dup_idxs) > 0:
