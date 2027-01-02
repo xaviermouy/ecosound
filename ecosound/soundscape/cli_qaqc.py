@@ -11,8 +11,8 @@ Usage
    # Run QA/QC on a folder of HMD NetCDF files
    ecosound qaqc run C:\\data\\deployment_01\\nc -o C:\\results\\deploy_01
 
-   # Customise sensitivity and enable tidal detection
-   ecosound qaqc run C:\\data\\deploy_01\\nc -s 3 --tidal -o C:\\results
+   # Customise sensitivity and add the level-shift test
+   ecosound qaqc run C:\\data\\deploy_01\\nc -s 3 --t5 -o C:\\results
 
    # Plot a previously-saved Measurement NetCDF
    ecosound qaqc plot C:\\results\\deploy_01\\qc_merged.nc
@@ -52,9 +52,16 @@ def qaqc():
 @click.option("--no-t1", is_flag=True, help="Disable T1 structural checks.")
 @click.option("--no-t2", is_flag=True, help="Disable T2 statistical checks.")
 @click.option("--no-t3", is_flag=True, help="Disable T3 PCA spectral check.")
-@click.option("--tidal", is_flag=True,
-              help="Enable T4 tidal flow-noise detection (off by default).")
-@click.option("--no-t5", is_flag=True, help="Disable T5 level-shift check.")
+@click.option("--tidal/--no-tidal", default=True, show_default=True,
+              help="T4 tidal flow-noise detection.")
+@click.option("--tidal-min-reach", type=float, default=100.0,
+              show_default=True,
+              help="Ignore tidal noise that stays below this frequency (Hz). "
+                   "Use 0 to flag all of it.")
+@click.option("--t5/--no-t5", "t5", default=False, show_default=True,
+              help="T5 level-shift check.")
+@click.option("--no-t7", is_flag=True,
+              help="Disable T7 electronic noise detection.")
 @click.option("--db-range", nargs=2, type=float, default=(30, 115),
               show_default=True,
               help="dB colour range for the overview plot (min max).")
@@ -65,7 +72,8 @@ def qaqc():
 @click.option("--dask/--no-dask", default=False, show_default=True,
               help="Use Dask for lazy loading of HMD data.")
 def run(hmd_folder, output_dir, sensitivity, ls_sensitivity, min_duration,
-        rolling_window, no_t0, no_t1, no_t2, no_t3, tidal, no_t5,
+        rolling_window, no_t0, no_t1, no_t2, no_t3, tidal, tidal_min_reach,
+        t5, no_t7,
         db_range, no_plot, export_csv, dask):
     """Run QA/QC on a folder of HMD NetCDF files.
 
@@ -80,8 +88,8 @@ def run(hmd_folder, output_dir, sensitivity, ls_sensitivity, min_duration,
     \b
     Examples:
       ecosound qaqc run C:\\data\\deploy_01\\nc
-      ecosound qaqc run ./nc_files -s 3 --tidal -o ./results
-      ecosound qaqc run ./nc_files --no-t3 --no-t5 --csv
+      ecosound qaqc run ./nc_files -s 3 --t5 -o ./results
+      ecosound qaqc run ./nc_files --no-t3 --no-tidal --csv
     """
     # Imports are deferred so --help is fast even without heavy dependencies
     from ecosound.soundscape.hmd import HMD
@@ -109,7 +117,9 @@ def run(hmd_folder, output_dir, sensitivity, ls_sensitivity, min_duration,
         run_t2=not no_t2,
         run_t3=not no_t3,
         detect_tidal_noise=tidal,
-        run_t5=not no_t5,
+        tidal_min_reach_hz=tidal_min_reach,
+        run_t5=t5,
+        run_t7=not no_t7,
     )
     qc.run()
 

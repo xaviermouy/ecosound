@@ -12,9 +12,11 @@ T0 - Gross range     Broadband SPL exceeding system clipping level.
 T1 - Structural      Data gaps, missing data, and zero-effort periods.
 T2 - Statistical     Rolling-window MAD outliers and flat-line detection.
 T3 - Spectral        PCA-based spectral shape anomaly detection.
-T4 - Tidal           Tidal flow-noise correlation (optional).
-T5 - Level shift     PELT changepoint detection for calibration drift.
-T6 - Rolling var     Per-band rolling variance flat-line detection.
+T4 - Flow noise      Low-frequency flow noise that follows the tidal cycle.
+T5 - Level shift     PELT changepoint detection for calibration drift (optional).
+T6 - Rolling var     Per-band rolling variance flat-line detection (optional).
+T7 - Electronic      Abrupt, steady rise of the noise floor at both ends of the
+                     spectrum (recorder or hydrophone electronic noise).
 
 QARTOD flags
 ------------
@@ -49,7 +51,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import ruptures
-from scipy.ndimage import binary_dilation, label as ndimage_label
+from scipy.ndimage import find_objects, label as ndimage_label
 from sklearn.decomposition import PCA
 
 from ecosound.core.measurement import Measurement
@@ -58,6 +60,9 @@ from ecosound.soundscape.hmd import HMD
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 __all__ = ["HMDQualityChecker"]
+
+# Lowest frequency analysed, in Hz
+_MIN_FREQ_HZ = 10.0
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +103,7 @@ def _flag_matrix_to_events(
     severity_matrix: np.ndarray | None = None,
     severity_unit: str = "",
     description: str = "",
+    freq_edges: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> list[_QCEvent]:
     """Convert a boolean flag matrix (time x freq) into bounding-box events.
 
@@ -105,18 +111,22 @@ def _flag_matrix_to_events(
     then extracts the bounding box (time range, frequency range) of each
     component.  Components shorter than min_duration_min are discarded.
     If a severity_matrix is provided, the maximum severity within each
-    component is recorded.
+    component is recorded.  ``freq_edges`` gives the lower and upper edge of
+    each column, so that an event in a single band still has a height.
     """
     if not flag_matrix.any():
         return []
-    labelled, n_components = ndimage_label(flag_matrix)
+    labelled, _ = ndimage_label(flag_matrix)
     events = []
-    for comp_id in range(1, n_components + 1):
-        rows, cols = np.where(labelled == comp_id)
+    for comp_id, box in enumerate(find_objects(labelled), start=1):
+        rows, cols = np.where(labelled[box] == comp_id)
+        rows, cols = rows + box[0].start, cols + box[1].start
         t_start = pd.Timestamp(times[rows.min()])
         t_end = pd.Timestamp(times[rows.max()])
-        f_lo = float(freqs[cols.min()])
-        f_hi = float(freqs[cols.max()])
+        f_lo = float((freqs if freq_edges is None
+                      else freq_edges[0])[cols.min()])
+        f_hi = float((freqs if freq_edges is None
+                      else freq_edges[1])[cols.max()])
         dur = (t_end - t_start).total_seconds() / 60
         if dur < min_duration_min:
             continue
@@ -134,22 +144,228 @@ def _flag_matrix_to_events(
 
 
 # ---------------------------------------------------------------------------
+# Helpers: runs of flagged minutes
+# ---------------------------------------------------------------------------
+
+def _runs(mask):
+    """Return ``[(start, stop), ...]`` index pairs of the True runs in mask."""
+    edges = np.flatnonzero(np.diff(np.r_[0, np.asarray(mask, dtype=int), 0]))
+    return list(zip(edges[::2].tolist(), edges[1::2].tolist()))
+
+
+def _close_gaps(mask, max_gap):
+    """Fill False runs of at most max_gap samples that lie between True runs."""
+    out = mask.copy()
+    for start, stop in _runs(~mask):
+        if start > 0 and stop < len(mask) and stop - start <= max_gap:
+            out[start:stop] = True
+    return out
+
+
+# ---------------------------------------------------------------------------
+# T7 helper: electronic noise
+# ---------------------------------------------------------------------------
+
+def _floor_steps(levels, window=10):
+    """Change of the noise floor (minimum level) across each time index.
+
+    Entry ``i`` is the minimum of the ``window`` samples from ``i`` on, less
+    the minimum of the ``window`` samples before ``i``, per band.  It is NaN
+    where either side has fewer than 3 valid samples.
+    """
+    frame = pd.DataFrame(levels)
+    before = frame.rolling(window, min_periods=3).min().shift(1)
+    after = frame[::-1].rolling(window, min_periods=3).min()[::-1]
+    return (after - before).to_numpy()
+
+
+def _find_electronic_noise(band_ts, min_rise_db=6.0, max_spread_db=1.0,
+                           window_min=60, tolerance_db=2.0,
+                           min_duration_min=30):
+    """Find periods of raised electronic noise in decidecade band levels.
+
+    Electronic noise adds a constant to every band, so it shows where ambient
+    sound is weakest: at the two lowest and at the two highest full bands.
+    A period is reported when, in all four of these bands at once,
+
+    1. the noise floor is at least ``min_rise_db`` above the quietest floor of
+       the same deployment,
+    2. the floor is steady (median within ``max_spread_db`` of the 5th
+       percentile over ``window_min``), and
+    3. the floor jumps by at least ``min_rise_db`` within minutes at the start
+       or at the end of the period.  Wind, currents and ships do not do this.
+
+    All levels are relative to the deployment itself.  Noise that is present
+    during a whole deployment has no quiet reference and is not found.
+
+    Returns a list of ``(start, stop, rise_db)`` with stop exclusive.
+    """
+    n_times, n_bands = band_ts.shape
+    if n_bands < 6:
+        return []
+    # The last band is usually cut by the Nyquist frequency, so it is left out
+    x = band_ts[:, [0, 1, n_bands - 3, n_bands - 2]]
+    valid = ~np.isnan(x).any(axis=1)
+    if valid.sum() < 2 * window_min:
+        return []
+
+    rolling = pd.DataFrame(x).rolling(window_min, center=True,
+                                      min_periods=window_min // 2)
+    floor = rolling.quantile(0.05).to_numpy(copy=True)
+    median = rolling.quantile(0.5).to_numpy()
+    floor[~valid] = np.nan
+    quiet = np.nanquantile(floor, 0.02, axis=0)
+    seed = ((floor - quiet >= min_rise_db)
+            & (median - floor <= max_spread_db)).all(axis=1)
+
+    steps = _floor_steps(x)
+    all_bands = ~np.isnan(steps).any(axis=1)
+    step_up = np.where(all_bands, steps.min(axis=1), -np.inf)
+    step_down = np.where(all_bands, -steps.max(axis=1), -np.inf)
+
+    found = []
+    done = np.zeros(n_times, dtype=bool)
+    for a, b in _runs(_close_gaps(seed, window_min)):
+        if done[a:b].any():
+            continue
+        level = np.nanmedian(floor[a:b][seed[a:b]], axis=0)
+        # Grow from the first seed while the floor holds
+        holds = _close_gaps((x >= level - tolerance_db).all(axis=1) | ~valid, 3)
+        i = a + int(np.argmax(seed[a:b]))
+        if not holds[i]:
+            continue
+        start = stop = i
+        while start > 0 and holds[start - 1]:
+            start -= 1
+        while stop < n_times and holds[stop]:
+            stop += 1
+        while start < stop and not valid[start]:
+            start += 1
+        while stop > start and not valid[stop - 1]:
+            stop -= 1
+        if stop - start < min_duration_min or done[start:stop].any():
+            continue
+        # A natural rise can run into the noise.  Where an end is gradual but
+        # the floor jumps further inside, the period starts or ends there.
+        if step_up[start] < min_rise_db:
+            jump = start + int(np.argmax(step_up[start:stop]))
+            if step_up[jump] >= min_rise_db:
+                start = jump
+        if stop < n_times and step_down[stop] < min_rise_db:
+            jump = start + int(np.argmax(step_down[start:stop]))
+            if step_down[jump] >= min_rise_db:
+                stop = jump
+        abrupt = (step_up[start] >= min_rise_db
+                  or (stop < n_times and step_down[stop] >= min_rise_db))
+        if not abrupt or stop - start < min_duration_min:
+            continue
+        done[start:stop] = True
+        rise = np.nanmedian(floor[start:stop], axis=0) - quiet
+        found.append((start, stop, float(np.median(rise))))
+    return sorted(found)
+
+
+# ---------------------------------------------------------------------------
+# T4 helper: tidal flow noise
+# ---------------------------------------------------------------------------
+
+# Principal lunar semidiurnal tide (M2) and the flood/ebb cycle (M4), in hours
+_TIDAL_PERIODS_H = (12.42, 6.21)
+
+
+def _tidal_lock(hours, min_events=10):
+    """Rayleigh statistic ``n * R**2`` of event times against the tide.
+
+    Returns the larger value of the M2 and M4 periods, or 0 with fewer than
+    ``min_events`` events.  Values above 6.9 have p < 0.001 per period if the
+    events are independent and unrelated to the tide.
+    """
+    hours = np.asarray(hours, dtype=float)
+    if len(hours) < min_events:
+        return 0.0
+    return max(len(hours) * np.abs(np.mean(np.exp(2j * np.pi * hours / p))) ** 2
+               for p in _TIDAL_PERIODS_H)
+
+
+def _find_flow_noise(band_ts, band_centers, min_rise_db=30.0,
+                     min_reach_hz=100.0, band_rise_db=10.0,
+                     min_duration_min=20, max_gap_min=45, min_lock=6.9):
+    """Find tidal flow noise in decidecade band levels.
+
+    An event is a period of at least ``min_duration_min`` recorded minutes in
+    which the level below about 17 Hz is ``min_rise_db`` above the quiet level
+    (10th percentile) of the deployment.  Recording pauses of up to
+    ``max_gap_min`` are bridged.  Its upper frequency is the highest band, going
+    up without interruption from 40 Hz or lower, that is raised by ``band_rise_db`` relative to
+    the 12 hours before and after.  Events that stay below ``min_reach_hz`` are
+    dropped.  Nothing is reported unless event times follow the tide.
+
+    Returns ``(events, lock)`` with events as ``(start, stop, rise_db,
+    last_band_index)`` and lock as returned by :func:`_tidal_lock`.
+    """
+    valid = ~np.isnan(band_ts[:, 0])
+    low = np.flatnonzero(band_centers <= max(17.0, band_centers[0]))
+    if valid.sum() < 24 * 60:
+        return [], 0.0
+    total = np.nansum(10.0 ** (band_ts[:, low] / 10.0), axis=1)
+    total[~valid] = np.nan
+    level = 10.0 * np.log10(total)
+    quiet = np.nanquantile(level, 0.10)
+    smooth = pd.Series(level).rolling(9, center=True, min_periods=4
+                                      ).median().to_numpy(copy=True)
+    smooth[~valid] = np.nan
+    idx = np.flatnonzero(smooth > quiet + min_rise_db)
+    if len(idx) == 0:
+        return [], 0.0
+
+    candidates = []
+    for group in np.split(idx, np.flatnonzero(np.diff(idx) > max_gap_min) + 1):
+        a, b = int(group[0]), int(group[-1]) + 1
+        if (len(group) >= min_duration_min
+                and len(group) >= 0.6 * valid[a:b].sum()):
+            candidates.append((a, b, float(np.nanmax(smooth[a:b]) - quiet)))
+
+    noisy = np.zeros(len(valid), dtype=bool)
+    for a, b, _ in candidates:
+        noisy[a:b] = True
+    events = []
+    for a, b, rise in candidates:
+        around = np.r_[max(0, a - 720):a, b:min(len(valid), b + 720)]
+        around = around[valid[around] & ~noisy[around]]
+        if len(around) < 60:
+            around = np.flatnonzero(valid & ~noisy)
+        raised = (np.nanmedian(band_ts[a:b], axis=0)
+                  - np.nanmedian(band_ts[around], axis=0)) > band_rise_db
+        # In rough weather the lowest bands may stand out less than the next
+        # ones, so the raised range may start anywhere up to 40 Hz
+        first = int(np.argmax(raised))
+        if not raised[first] or band_centers[first] > 40:
+            continue
+        above = np.flatnonzero(~raised[first:])
+        last = first + int(above[0]) - 1 if len(above) else len(raised) - 1
+        if band_centers[last] >= min_reach_hz:
+            events.append((a, b, rise, last))
+
+    return events, _tidal_lock([(a + b) / 2 / 60 for a, b, _, _ in events])
+
+
+# ---------------------------------------------------------------------------
 # Helper: merge nearby / overlapping events across all tests
 # ---------------------------------------------------------------------------
 
 def _merge_nearby_events(
     events: list[_QCEvent],
-    time_gap_hours: float = 4.0,
+    time_gap_hours: float = 0.0,
 ) -> list[_QCEvent]:
-    """Merge events that overlap or are close in time.
+    """Merge events of the same issue type that overlap or are close in time.
 
-    Two events merge when they overlap or are within ``time_gap_hours``
-    of each other, regardless of their frequency ranges.  Merging is
-    greedy and iterative -- repeats until no more merges are possible.
-    The merged event keeps the worst flag, highest severity, earliest
-    start, latest end, widest frequency span, and combined test names /
-    issue types.  Works across all tests (not restricted to same
-    test_name).
+    Two events merge when they have the same ``issue_type`` and overlap or lie
+    within ``time_gap_hours`` of each other, regardless of their frequency
+    ranges.  Different issue types stay separate, so that a short problem is
+    not stretched by an unrelated one.  Merging is greedy and iterative --
+    repeats until no more merges are possible.  The merged event keeps the
+    worst flag, highest severity, earliest start, latest end, widest frequency
+    span, and combined test names.
     """
     if len(events) <= 1:
         return list(events)
@@ -157,7 +373,8 @@ def _merge_nearby_events(
     time_gap = pd.Timedelta(hours=time_gap_hours)
 
     def _time_close(a, b):
-        return (a.start_time <= b.end_time + time_gap
+        return (a.issue_type == b.issue_type
+                and a.start_time <= b.end_time + time_gap
                 and b.start_time <= a.end_time + time_gap)
 
     def _do_merge(a, b):
@@ -227,13 +444,15 @@ class HMDQualityChecker:
         Override sensitivity for T5 only.
         1 = 10 dB, 2 = 6 dB, 3 = 4 dB.  Defaults to ``sensitivity``.
     min_event_duration_min : float
-        Ignore events shorter than this (minutes).  Default 60.
+        Ignore T0, T2, T3, T5 and T6 events shorter than this (minutes).
+        Default 60.  T4 and T7 use their own minimum of 20 and 30 minutes.
     rolling_window_hours : float
         Window for T2 rolling statistics (hours).  Default 6.
     gap_tolerance_sec : float
         Tolerance for T1 gap detection (seconds).  Default 5.
     merge_gap_hours : float
-        Merge events separated by less than this many hours.  Default 4.
+        Merge events of the same issue type that are separated by at most
+        this many hours.  Default 0 (only overlapping events merge).
     freq_range : tuple, optional
         ``(fmin, fmax)`` in Hz to restrict the analysis.
     run_t0 : bool
@@ -245,11 +464,17 @@ class HMDQualityChecker:
     run_t3 : bool
         Enable T3 PCA spectral anomaly detection.  Default True.
     detect_tidal_noise : bool
-        Enable T4 tidal flow noise detection.  Default False.
+        Enable T4 tidal flow noise detection.  Default True.
+    tidal_min_reach_hz : float
+        T4 ignores flow noise that stays below this frequency.  Default 100.
+        Lower it (0 for no limit) to also flag weak flow noise.
     run_t5 : bool
-        Enable T5 level-shift detection.  Default True.
+        Enable T5 level-shift detection.  Default False, because natural
+        changes in ambient level trigger it in most deployments.
     run_t6 : bool
         Enable T6 rolling-variance anomaly detection.  Default False.
+    run_t7 : bool
+        Enable T7 electronic noise detection.  Default True.
 
     Examples
     --------
@@ -272,13 +497,13 @@ class HMDQualityChecker:
     >>> # Export per-test detections separately
     >>> per_test = qc.to_measurement(merged=False)
     >>>
-    >>> # Separate level-shift sensitivity
-    >>> qc = HMDQualityChecker(hmd, sensitivity=2,
+    >>> # Add the level-shift test
+    >>> qc = HMDQualityChecker(hmd, run_t5=True,
     ...                        level_shift_sensitivity=1)
     >>> qc.run()
     >>>
     >>> # Disable specific tests
-    >>> qc = HMDQualityChecker(hmd, run_t3=False, detect_tidal_noise=True)
+    >>> qc = HMDQualityChecker(hmd, run_t3=False, detect_tidal_noise=False)
     >>> qc.run()
     """
 
@@ -297,15 +522,17 @@ class HMDQualityChecker:
         min_event_duration_min: float = 60,
         rolling_window_hours: float = 6,
         gap_tolerance_sec: float = 5,
-        merge_gap_hours: float = 4.0,
+        merge_gap_hours: float = 0.0,
         freq_range: tuple | None = None,
         run_t0: bool = True,
         run_t1: bool = True,
         run_t2: bool = True,
         run_t3: bool = True,
-        detect_tidal_noise: bool = False,
-        run_t5: bool = True,
+        detect_tidal_noise: bool = True,
+        tidal_min_reach_hz: float = 100.0,
+        run_t5: bool = False,
         run_t6: bool = False,
+        run_t7: bool = True,
     ):
         if hmd.ds is None:
             raise ValueError("HMD object has no data. Call hmd.load_nc_files() first.")
@@ -328,8 +555,10 @@ class HMDQualityChecker:
         self.run_t2 = run_t2
         self.run_t3 = run_t3
         self.detect_tidal_noise = detect_tidal_noise
+        self.tidal_min_reach_hz = tidal_min_reach_hz
         self.run_t5 = run_t5
         self.run_t6 = run_t6
+        self.run_t7 = run_t7
 
         preset = self._PRESETS[sensitivity]
         self.mad_k = preset[0]
@@ -347,6 +576,7 @@ class HMDQualityChecker:
         self.band_ts = None
         self.band_names = None
         self.band_centers = None
+        self.band_edges = None
         self.band_info = None
         self.duty_cycle = None
 
@@ -374,6 +604,8 @@ class HMDQualityChecker:
         ds = self.hmd.ds
         if self.freq_range is not None:
             ds = ds.sel(frequency=slice(*self.freq_range))
+        # Some HMD files start at 0 Hz, where decidecade bands are undefined
+        ds = ds.sel(frequency=slice(_MIN_FREQ_HZ, None))
         self.ds = ds
 
         # PSD matrix and axes (compute if lazy/dask)
@@ -406,6 +638,8 @@ class HMDQualityChecker:
 
         self.band_ts = np.column_stack(band_levels)
         self.band_centers = np.array([fc for fc, _, _ in self.band_info])
+        self.band_edges = (np.array([lo for _, lo, _ in self.band_info]),
+                           np.array([hi for _, _, hi in self.band_info]))
 
         print(f"Data: {len(self.times)} time steps x "
               f"{len(self.freqs)} HMD bins -> "
@@ -413,6 +647,19 @@ class HMDQualityChecker:
         print(f"Time range: {pd.Timestamp(self.times[0])} -> "
               f"{pd.Timestamp(self.times[-1])}")
         print(f"Freq range: {fmin:.0f} - {fmax:.0f} Hz\n")
+
+    def _minute_grid(self):
+        """Band levels and times on a regular 1-minute grid (gaps are NaN).
+
+        T4 and T7 count minutes, so recording gaps must take up their time.
+        """
+        minute = ((self.times - self.times[0])
+                  / np.timedelta64(1, "m")).round().astype(int)
+        grid = np.full((minute[-1] + 1, self.band_ts.shape[1]), np.nan)
+        grid[minute] = self.band_ts
+        times = (pd.Timestamp(self.times[0])
+                 + pd.to_timedelta(np.arange(len(grid)), unit="min"))
+        return grid, times
 
     # ------------------------------------------------------------------
     # T0 -- Gross range check
@@ -678,7 +925,8 @@ class HMDQualityChecker:
         Runs _process_band() in parallel across all decidecade bands to
         compute per-band MAD scores and flat-line flags.  Only flags a
         time step as anomalous if >40% of bands exceed the MAD threshold
-        simultaneously (broadband agreement filter).  Also adds percentile
+        simultaneously (broadband agreement filter), and as flat only if
+        more than half of the bands are flat.  Also adds percentile
         extremes for each band.  Produces QARTOD flag 4 (Fail) events.
         """
         print("-" * 60)
@@ -710,6 +958,10 @@ class HMDQualityChecker:
         broadband_mask = band_frac > 0.4
         mad_flag_fail = per_band_flag & broadband_mask[:, None]
 
+        # A dead sensor is flat across the spectrum.  Single flat bands are
+        # usually quiet periods at the recorder's own noise floor.
+        flatline_flag &= (flatline_flag.mean(axis=1) > 0.5)[:, None]
+
         # Percentile extremes
         for b in range(n_bands):
             ts = self.band_ts[:, b]
@@ -723,6 +975,7 @@ class HMDQualityChecker:
 
         events_fail = _flag_matrix_to_events(
             mad_flag_fail, self.times, self.band_centers,
+            freq_edges=self.band_edges,
             test_name="broadband_anomaly", issue_type="statistical_outlier",
             flag=4, min_duration_min=self.min_event_duration_min,
             severity_matrix=mad_scores, severity_unit="MAD_score",
@@ -730,6 +983,7 @@ class HMDQualityChecker:
         )
         events_flat = _flag_matrix_to_events(
             flatline_flag, self.times, self.band_centers,
+            freq_edges=self.band_edges,
             test_name="flat_line", issue_type="low_variance", flag=4,
             min_duration_min=self.min_event_duration_min,
             description="Low variance / flat-line detection",
@@ -787,6 +1041,7 @@ class HMDQualityChecker:
 
         events = _flag_matrix_to_events(
             pca_flag_mat, self.times, self.band_centers,
+            freq_edges=self.band_edges,
             test_name="pca_spectral", issue_type="spectral_anomaly", flag=3,
             min_duration_min=self.min_event_duration_min,
             severity_matrix=sev_mat, severity_unit="MAD_recon_error",
@@ -801,244 +1056,38 @@ class HMDQualityChecker:
     # T4 -- Tidal flow noise
     # ------------------------------------------------------------------
 
-    def _get_coordinates(self):
-        """Extract deployment lat/lon from the NetCDF global attributes.
-
-        Checks for ``geospatial_bounds`` (WKT POINT format) first, then
-        falls back to ``geospatial_lat_min`` / ``geospatial_lon_min``.
-        Returns ``(lat, lon)`` or ``None`` if coordinates are unavailable.
-        """
-        bounds = self.ds.attrs.get("geospatial_bounds", "")
-        if "POINT" in bounds:
-            parts = bounds.replace("POINT", "").strip(" ()")
-            try:
-                lat, lon = [float(x) for x in parts.split()]
-                return lat, lon
-            except ValueError:
-                pass
-        lat = self.ds.attrs.get("geospatial_lat_min")
-        lon = self.ds.attrs.get("geospatial_lon_min")
-        if lat is not None and lon is not None:
-            return float(lat), float(lon)
-        return None
-
-    def _fetch_noaa_tide(self, lat, lon, start, end):
-        """Fetch NOAA tide predictions for the nearest station.
-
-        Queries the NOAA CO-OPS API to find the closest tide-prediction
-        station (within 100 km), then downloads 6-minute interval
-        predictions for the deployment time range.  Tries up to 10
-        nearest stations in case some lack prediction data.  Returns a
-        DataFrame with 'time' and 'height_m' columns, or None on failure.
-        """
-        import json
-        import math
-        import urllib.request
-
-        print("  Fetching NOAA tide station list ...")
-        try:
-            url = ("https://api.tidesandcurrents.noaa.gov/mdapi/prod/"
-                   "webapi/stations.json?type=tidepredictions")
-            req = urllib.request.Request(url, headers={"User-Agent": "hmd-qaqc"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                station_data = json.loads(resp.read())
-        except Exception as e:
-            print(f"  Could not fetch station list: {e}")
-            return None
-
-        def haversine(lat1, lon1, lat2, lon2):
-            R = 6371
-            dlat, dlon = math.radians(lat2 - lat1), math.radians(lon2 - lon1)
-            a = (math.sin(dlat / 2) ** 2
-                 + math.cos(math.radians(lat1))
-                 * math.cos(math.radians(lat2))
-                 * math.sin(dlon / 2) ** 2)
-            return R * 2 * math.asin(math.sqrt(a))
-
-        candidates = sorted(
-            [(haversine(lat, lon, s["lat"], s["lng"]), s["id"], s["name"])
-             for s in station_data["stations"]])
-
-        for dist_km, sid, sname in candidates[:10]:
-            if dist_km > 100:
-                print("  No tide station within 100 km")
-                return None
-            try:
-                pred_url = (
-                    f"https://api.tidesandcurrents.noaa.gov/api/prod/datagetter"
-                    f"?begin_date={start}&end_date={end}"
-                    f"&station={sid}&product=predictions"
-                    f"&datum=MLLW&units=metric&time_zone=gmt"
-                    f"&format=json&interval=6")
-                req = urllib.request.Request(pred_url,
-                                            headers={"User-Agent": "hmd-qaqc"})
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    result = json.loads(resp.read())
-                if "predictions" in result and len(result["predictions"]) > 0:
-                    preds = result["predictions"]
-                    df = pd.DataFrame({
-                        "time": pd.to_datetime([p["t"] for p in preds]),
-                        "height_m": [float(p["v"]) for p in preds],
-                    })
-                    print(f"  Using station {sid}: {sname} "
-                          f"({dist_km:.1f} km away, {len(df)} predictions)")
-                    return df
-            except Exception:
-                continue
-        print("  No working tide station found nearby")
-        return None
-
-    def _tidal_flag_from_correlation(self, low_band, tide_current, tide_times):
-        """Flag time steps where low-frequency noise correlates with tidal current.
-
-        Interpolates the tidal current time series onto the HMD time axis,
-        then computes a rolling-window Pearson correlation (720-min window).
-        Time steps are flagged when the absolute correlation exceeds 0.3
-        and the noise level is above the 60th percentile.
-        """
-        valid_low = ~np.isnan(low_band)
-        if valid_low.sum() < 100:
-            return np.zeros(len(self.times), dtype=bool)
-        hmd_t = pd.to_datetime(self.times).astype(np.int64).astype(float)
-        tide_t = pd.to_datetime(tide_times).astype(np.int64).astype(float)
-        current_interp = np.interp(hmd_t, tide_t, tide_current)
-
-        win, min_valid = 720, 60
-        rolling_corr = pd.Series(low_band).rolling(
-            win, center=True, min_periods=min_valid
-        ).corr(pd.Series(current_interp)).values
-
-        level_threshold = np.nanpercentile(low_band[valid_low], 60)
-        flag = (np.abs(rolling_corr) > 0.3) & (low_band > level_threshold)
-        n_valid = (~np.isnan(rolling_corr)).sum()
-        if n_valid > 0:
-            frac = (np.abs(rolling_corr[~np.isnan(rolling_corr)]) > 0.3).mean()
-            print(f"    Rolling correlation: {frac*100:.1f}% of windows > 0.3")
-        return flag
-
-    def _tidal_flag_from_periodicity(self, low_band):
-        """Detect tidal periodicity via autocorrelation (fallback method).
-
-        When tide predictions are unavailable, checks the broadband time
-        series for peaks in its autocorrelation at semidiurnal (~6.2h) and
-        diurnal (~12.4h) tidal periods.  If tidal periodicity is found,
-        flags time steps above the 70th percentile.  Requires at least
-        24 hours (1440 min) of valid data.
-        """
-        valid = ~np.isnan(low_band)
-        if valid.sum() < 1440:
-            return np.zeros(len(low_band), dtype=bool)
-        ts = low_band.copy()
-        ts[~valid] = np.nanmedian(ts)
-        ts = ts - np.mean(ts)
-        max_lag = min(900, len(ts) // 2)
-        autocorr = np.correlate(ts, ts, mode="full")
-        autocorr = autocorr[len(ts) - 1:] / autocorr[len(ts) - 1]
-
-        has_peak = False
-        for lo, hi in [(340, 400), (700, 790)]:
-            if hi > max_lag:
-                continue
-            peak = np.max(autocorr[lo:hi])
-            if peak > 0.15:
-                period = lo + np.argmax(autocorr[lo:hi])
-                print(f"    Tidal periodicity: {period} min "
-                      f"({period/60:.1f}h), autocorr={peak:.2f}")
-                has_peak = True
-        if not has_peak:
-            print("    No tidal periodicity detected")
-            return np.zeros(len(low_band), dtype=bool)
-        threshold = np.nanpercentile(low_band[valid], 70)
-        return low_band > threshold
-
     def _run_t4_tidal(self):
-        """Detect tidal flow noise contamination.
+        """Detect tidal flow noise.
 
-        Attempts to identify flow-noise periods correlated with tidal
-        currents.  First tries NOAA tide-prediction correlation (if
-        coordinates are available), then falls back to autocorrelation-
-        based periodicity detection.  Flags affected bands individually
-        (elevated >3 dB above quiet-period median) and bridges duty-cycle
-        gaps with binary dilation.  Produces QARTOD flag 3 (Suspect).
+        Finds periods in which very low frequencies are far above the quiet
+        level of the deployment and the noise reaches at least
+        ``tidal_min_reach_hz``.  They
+        are reported only if their timing follows the 12.4 h or 6.2 h tidal
+        cycle.  Needs no coordinates and no internet connection.  See
+        :func:`_find_flow_noise`.  Produces QARTOD flag 3 (Suspect).
         """
         print("-" * 60)
         print("T4: Tidal flow noise detection")
         print("-" * 60)
 
-        n_times, n_bands = self.band_ts.shape
-        all_linear = np.power(10.0, self.band_ts / 10.0)
-        broadband = 10.0 * np.log10(np.nansum(all_linear, axis=1))
-        broadband[np.isinf(broadband)] = np.nan
-
-        tidal_flag = None
-        method = "periodicity detection"
-
-        coords = self._get_coordinates()
-        if coords is not None:
-            lat, lon = coords
-            print(f"  Coordinates from NC file: {lat:.4f}, {lon:.4f}")
-            t_start = pd.Timestamp(self.times[0]).strftime("%Y%m%d")
-            t_end = pd.Timestamp(self.times[-1]).strftime("%Y%m%d")
-            tide_df = self._fetch_noaa_tide(lat, lon, t_start, t_end)
-            if tide_df is not None:
-                dt_h = (np.diff(tide_df["time"].values)
-                        .astype("timedelta64[s]").astype(float) / 3600)
-                current = np.abs(np.diff(tide_df["height_m"].values) / dt_h)
-                tidal_flag = self._tidal_flag_from_correlation(
-                    broadband, current, tide_df["time"].values[:-1])
-                method = "NOAA tide correlation"
-                if not tidal_flag.any():
-                    print("  Correlation found nothing, trying periodicity ...")
-                    tidal_flag = self._tidal_flag_from_periodicity(broadband)
-                    method = "periodicity detection"
-        else:
-            print("  No coordinates in NC file")
-
-        if tidal_flag is None:
-            print("  Falling back to periodicity detection ...")
-            tidal_flag = self._tidal_flag_from_periodicity(broadband)
-
-        if not tidal_flag.any():
-            print("  No tidal flow noise detected")
+        band_ts, times = self._minute_grid()
+        found, lock = _find_flow_noise(
+            band_ts, self.band_centers, min_reach_hz=self.tidal_min_reach_hz)
+        if found and lock < 6.9:
+            print(f"  {len(found)} low-frequency events, too few or not "
+                  f"following the tide -- not flagged")
             return
-
-        # Per-band flagging
-        valid_data = ~np.isnan(self.band_ts[:, 0])
-        quiet_mask = ~tidal_flag & valid_data
-        noisy_mask = tidal_flag & valid_data
-        tidal_flag_mat = np.zeros((n_times, n_bands), dtype=bool)
-        affected_bands = []
-        for b in range(n_bands):
-            ts = self.band_ts[:, b]
-            if quiet_mask.sum() < 50 or noisy_mask.sum() < 50:
-                continue
-            quiet_med = np.nanmedian(ts[quiet_mask])
-            band_elevated = ts > (quiet_med + 3.0)
-            tidal_flag_mat[:, b] = tidal_flag & band_elevated
-            if tidal_flag_mat[:, b].any():
-                affected_bands.append(self.band_names[b])
-
-        # Bridge duty-cycle gaps
-        bridge = ((self.duty_cycle or {}).get("off_min", 0) + 5) or 5
-        struct = np.ones(bridge, dtype=bool)
-        for b in range(n_bands):
-            if tidal_flag_mat[:, b].any():
-                tidal_flag_mat[:, b] = binary_dilation(
-                    tidal_flag_mat[:, b], structure=struct)
-
-        self.events.extend(_flag_matrix_to_events(
-            tidal_flag_mat, self.times, self.band_centers,
-            test_name="tidal_flow_noise", issue_type="flow_noise", flag=3,
-            min_duration_min=self.min_event_duration_min,
-            description=f"Tidal flow noise ({method})",
-        ))
-
-        n_flagged = tidal_flag.sum()
-        pct = n_flagged / max(1, valid_data.sum()) * 100
-        if affected_bands:
-            print(f"  Affected bands: {len(affected_bands)}/{n_bands} "
-                  f"({affected_bands[0]} to {affected_bands[-1]})")
-        print(f"  Flagged {n_flagged} minutes ({pct:.1f}%) as tidal flow noise")
+        for start, stop, rise, last_band in found:
+            self.events.append(_QCEvent(
+                start_time=times[start],
+                end_time=times[stop - 1],
+                freq_min_hz=float(self.freqs.min()),
+                freq_max_hz=float(self.band_edges[1][last_band]),
+                test_name="tidal_flow_noise", issue_type="flow_noise", flag=3,
+                severity=rise, severity_unit="dB above quiet level",
+                description="Tidal flow noise",
+            ))
+        print(f"  {len(found)} flow noise events")
 
     # ------------------------------------------------------------------
     # T5 -- Level shift (PELT changepoint)
@@ -1130,6 +1179,7 @@ class HMDQualityChecker:
 
         self.events.extend(_flag_matrix_to_events(
             flag_up, self.times, band_centers,
+            freq_edges=self.band_edges,
             test_name="level_shift", issue_type="calibration_drift", flag=3,
             min_duration_min=self.min_event_duration_min,
             severity_matrix=severity, severity_unit="dB above baseline",
@@ -1207,12 +1257,41 @@ class HMDQualityChecker:
 
         events = _flag_matrix_to_events(
             flag_matrix, self.times, self.band_centers,
+            freq_edges=self.band_edges,
             test_name="rolling_variance", issue_type="low_variance",
             flag=4, min_duration_min=self.min_event_duration_min,
             description="Low rolling variance (flat-line)",
         )
         print(f"  {len(events)} flat-line events detected")
         self.events.extend(events)
+
+    # ------------------------------------------------------------------
+    # T7 -- Electronic noise
+    # ------------------------------------------------------------------
+
+    def _run_t7_electronic_noise(self):
+        """Detect periods in which electronic noise raises the noise floor.
+
+        See :func:`_find_electronic_noise`.  Affected periods are flagged at
+        all frequencies with QARTOD flag 4 (Fail).
+        """
+        print("-" * 60)
+        print("T7: Electronic noise detection")
+        print("-" * 60)
+
+        band_ts, times = self._minute_grid()
+        found = _find_electronic_noise(band_ts)
+        for start, stop, rise in found:
+            self.events.append(_QCEvent(
+                start_time=times[start],
+                end_time=times[stop - 1],
+                freq_min_hz=float(self.freqs.min()),
+                freq_max_hz=float(self.freqs.max()),
+                test_name="electronic_noise", issue_type="electronic_noise",
+                flag=4, severity=rise, severity_unit="dB above quiet floor",
+                description="Noise floor raised at both ends of the spectrum",
+            ))
+        print(f"  {len(found)} electronic noise events")
 
     # ------------------------------------------------------------------
     # Event classification
@@ -1255,6 +1334,7 @@ class HMDQualityChecker:
         >>> qc.run()
         >>> print(f"{len(qc.merged_events)} merged events found")
         """
+        self.events = []
         self._prepare_data()
         if self.run_t0:
             self._run_t0_gross_range()
@@ -1270,6 +1350,8 @@ class HMDQualityChecker:
             self._run_t5_level_shift()
         if self.run_t6:
             self._run_t6_rolling_variance()
+        if self.run_t7:
+            self._run_t7_electronic_noise()
         self._classify_events()
 
         n_before = len(self.events)
@@ -1476,8 +1558,18 @@ class HMDQualityChecker:
 
         # Panel 1: LTSA
         ax = axes[0]
-        t_edges = mdates.date2num(pd.to_datetime(self.times))
-        im = ax.pcolormesh(t_edges, self.freqs, self.psd.T,
+        # Average long records in time: the figure is under 3000 pixels wide
+        # and drawing every minute can take several GB of memory
+        step = int(np.ceil(len(self.times) / 3000))
+        starts = np.arange(0, len(self.times), step)
+        psd = self.psd
+        if step > 1:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", category=RuntimeWarning)
+                psd = np.array([np.nanmedian(self.psd[i:i + step], axis=0)
+                                for i in starts])
+        t_edges = mdates.date2num(pd.to_datetime(self.times[starts]))
+        im = ax.pcolormesh(t_edges, self.freqs, psd.T,
                            vmin=db_range[0], vmax=db_range[1],
                            cmap="viridis", shading="auto", rasterized=True)
         ax.set_yscale("log")
@@ -1530,6 +1622,8 @@ class HMDQualityChecker:
         ax.set_title("Event Timeline by Test")
         ax.set_ylabel("Test")
 
+        axes[2].set_xlim(pd.Timestamp(self.times[0]),
+                         pd.Timestamp(self.times[-1]))
         axes[2].xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
         axes[2].xaxis.set_major_locator(mdates.WeekdayLocator(interval=1))
         fig.autofmt_xdate()
