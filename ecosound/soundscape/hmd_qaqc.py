@@ -41,9 +41,10 @@ Usage
 
 from __future__ import annotations
 
+import uuid
 import warnings
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 
 import matplotlib.dates as mdates
 import matplotlib.patches as mpatches
@@ -63,6 +64,9 @@ __all__ = ["HMDQualityChecker"]
 
 # Lowest frequency analysed, in Hz
 _MIN_FREQ_HZ = 10.0
+
+# Time step of HMD data
+_ONE_MINUTE = pd.Timedelta(minutes=1)
 
 
 # ---------------------------------------------------------------------------
@@ -122,7 +126,8 @@ def _flag_matrix_to_events(
         rows, cols = np.where(labelled[box] == comp_id)
         rows, cols = rows + box[0].start, cols + box[1].start
         t_start = pd.Timestamp(times[rows.min()])
-        t_end = pd.Timestamp(times[rows.max()])
+        # Each time stamp is the start of a minute, which the event includes
+        t_end = pd.Timestamp(times[rows.max()]) + _ONE_MINUTE
         f_lo = float((freqs if freq_edges is None
                       else freq_edges[0])[cols.min()])
         f_hi = float((freqs if freq_edges is None
@@ -214,7 +219,10 @@ def _find_electronic_noise(band_ts, min_rise_db=6.0, max_spread_db=1.0,
     floor = rolling.quantile(0.05).to_numpy(copy=True)
     median = rolling.quantile(0.5).to_numpy()
     floor[~valid] = np.nan
-    quiet = np.nanquantile(floor, 0.02, axis=0)
+    # Minutes far below the usual floor are a dead or disconnected sensor, not
+    # a quiet sea: using them as reference would flag all the good data
+    dead = (floor < np.nanmedian(floor, axis=0) - 30.0).all(axis=1)
+    quiet = np.nanquantile(floor[~dead], 0.02, axis=0)
     seed = ((floor - quiet >= min_rise_db)
             & (median - floor <= max_spread_db)).all(axis=1)
 
@@ -420,6 +428,114 @@ def _merge_nearby_events(
     return merged
 
 
+# ---------------------------------------------------------------------------
+# Helpers: figure panels, shared with the command line
+# ---------------------------------------------------------------------------
+
+_FLAG_STYLE = {3: ("orange", 0.35), 4: ("red", 0.45), 9: ("gray", 0.5)}
+
+
+def _draw_ltsa(ax, times, freqs, psd, db_range):
+    """Draw the spectrogram of the whole record."""
+    # Average long records in time: the figure is under 3000 pixels wide
+    # and drawing every minute can take several GB of memory
+    step = int(np.ceil(len(times) / 3000))
+    starts = np.arange(0, len(times), step)
+    if step > 1:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            psd = np.array([np.nanmedian(psd[i:i + step], axis=0)
+                            for i in starts])
+    im = ax.pcolormesh(mdates.date2num(pd.to_datetime(times[starts])),
+                       freqs, psd.T, vmin=db_range[0], vmax=db_range[1],
+                       cmap="viridis", shading="auto", rasterized=True)
+    ax.set_yscale("log")
+    ax.set_ylabel("Frequency (Hz)")
+    cb = ax.figure.colorbar(im, ax=ax, pad=0.01, aspect=30)
+    cb.set_label("PSD (dB re 1 uPa^2/Hz)")
+
+
+def _draw_boxes(ax, events):
+    """Draw each event as a box in time and frequency."""
+    for ev in events:
+        c, alpha = _FLAG_STYLE.get(ev.flag, ("blue", 0.3))
+        t0 = mdates.date2num(ev.start_time)
+        t1 = mdates.date2num(ev.end_time)
+        ax.add_patch(mpatches.Rectangle(
+            (t0, ev.freq_min_hz), t1 - t0, ev.freq_max_hz - ev.freq_min_hz,
+            linewidth=1, edgecolor=c, facecolor=c, alpha=alpha))
+    ax.legend(handles=[
+        mpatches.Patch(facecolor="orange", alpha=0.5, label="Suspect (3)"),
+        mpatches.Patch(facecolor="red", alpha=0.5, label="Fail (4)"),
+        mpatches.Patch(facecolor="gray", alpha=0.5, label="Missing (9)"),
+    ], loc="upper right", fontsize=8)
+
+
+def _format_dates(ax):
+    """Date labels that suit records of a few hours to several years."""
+    locator = mdates.AutoDateLocator()
+    ax.xaxis.set_major_locator(locator)
+    ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
+
+
+def _draw_timeline(ax, events):
+    """Draw one row per test, with a bar for each event."""
+    names = list(dict.fromkeys(ev.test_name for ev in events))
+    for ev in events:
+        c, _ = _FLAG_STYLE.get(ev.flag, ("blue", 0.3))
+        t0 = mdates.date2num(ev.start_time)
+        t1 = mdates.date2num(ev.end_time)
+        ax.barh(names.index(ev.test_name), t1 - t0, left=t0, height=0.6,
+                color=c, alpha=0.7)
+    ax.set_yticks(range(len(names)))
+    ax.set_yticklabels(names, fontsize=8)
+    ax.set_title("Event Timeline by Test")
+    ax.set_ylabel("Test")
+
+
+def _plot_saved_events(df, save_path=None, hmd=None, db_range=(30, 115)):
+    """Draw events read back from a QA/QC NetCDF file.
+
+    ``df`` is the ``data`` table of the Measurement.  With ``hmd``, the boxes
+    are drawn on its spectrogram.
+    """
+    events = [
+        _QCEvent(
+            start_time=pd.Timestamp(r.time_min_date),
+            end_time=pd.Timestamp(r.time_max_date),
+            freq_min_hz=float(r.frequency_min),
+            freq_max_hz=float(r.frequency_max),
+            test_name=str(r.test_name), issue_type=str(r.issue_type),
+            flag=int(float(r.label_subclass)), severity=0.0, severity_unit="",
+            description="")
+        for r in df.itertuples()]
+    fig, axes = plt.subplots(2, 1, figsize=(14, 9), height_ratios=[2, 1],
+                             sharex=True, layout="constrained")
+    if hmd is not None:
+        ds = hmd.ds.sel(frequency=slice(_MIN_FREQ_HZ, None)).sortby("time")
+        _draw_ltsa(axes[0], ds.time.values, ds.frequency.values,
+                   ds.psd.transpose("time", "frequency").values, db_range)
+    else:
+        axes[0].set_yscale("log")
+        axes[0].set_ylabel("Frequency (Hz)")
+        axes[0].set_ylim(min(e.freq_min_hz for e in events) * 0.8,
+                         max(e.freq_max_hz for e in events) * 1.25)
+    axes[0].set_title("QC Events")
+    _draw_boxes(axes[0], events)
+    _draw_timeline(axes[1], events)
+    if hmd is None:
+        start = min(e.start_time for e in events)
+        end = max(e.end_time for e in events)
+        margin = (end - start) * 0.02
+        axes[1].set_xlim(start - margin, end + margin)
+    _format_dates(axes[1])
+    if save_path:
+        fig.savefig(save_path, dpi=150)
+        plt.close(fig)
+    else:
+        plt.show()
+
+
 # ===================================================================
 # Main checker class
 # ===================================================================
@@ -606,6 +722,13 @@ class HMDQualityChecker:
             ds = ds.sel(frequency=slice(*self.freq_range))
         # Some HMD files start at 0 Hz, where decidecade bands are undefined
         ds = ds.sel(frequency=slice(_MIN_FREQ_HZ, None))
+        if ds.sizes["frequency"] == 0 or ds.sizes["time"] == 0:
+            raise ValueError(
+                f"No HMD data to check at or above {_MIN_FREQ_HZ:.0f} Hz"
+                + (f" in freq_range {tuple(self.freq_range)}"
+                   if self.freq_range is not None else ""))
+        if not ds.indexes["time"].is_monotonic_increasing:
+            ds = ds.sortby("time")
         self.ds = ds
 
         # PSD matrix and axes (compute if lazy/dask)
@@ -615,6 +738,24 @@ class HMDQualityChecker:
         self.psd = psd_data.values
         self.times = ds.time.values
         self.freqs = ds.frequency.values.astype(float)
+
+        if len(self.times) > 1:
+            step = np.median(np.diff(self.times)) / np.timedelta64(1, "s")
+            if abs(step - 60) > 1:
+                warnings.warn(
+                    f"QA/QC expects one spectrum per minute, but the data have "
+                    f"one every {step:g} s. Results may be wrong.")
+
+        # Some files hold numbers, not NaN, where nothing was recorded
+        if "deployment" in self.ds and len(
+                np.unique(self.ds["deployment"].values.astype(str))) > 1:
+            warnings.warn(
+                "The data hold several deployments. Run QA/QC on one "
+                "deployment at a time: levels are compared within a deployment.")
+
+        zero_effort = self._zero_effort()
+        if zero_effort.any() and not np.isnan(self.psd[zero_effort]).all():
+            self.psd = np.where(zero_effort[:, None], np.nan, self.psd)
 
         # Decidecade band levels
         fmin = float(self.freqs.min())
@@ -647,6 +788,15 @@ class HMDQualityChecker:
         print(f"Time range: {pd.Timestamp(self.times[0])} -> "
               f"{pd.Timestamp(self.times[-1])}")
         print(f"Freq range: {fmin:.0f} - {fmax:.0f} Hz\n")
+
+    def _zero_effort(self):
+        """Time steps in which nothing was recorded."""
+        if "effort" not in self.ds:
+            return np.all(np.isnan(self.psd), axis=1)
+        effort = self.ds["effort"].values
+        if np.issubdtype(effort.dtype, np.timedelta64):
+            return effort == np.timedelta64(0, "ns")
+        return effort == 0
 
     def _minute_grid(self):
         """Band levels and times on a regular 1-minute grid (gaps are NaN).
@@ -686,11 +836,7 @@ class HMDQualityChecker:
             psd_hi = 180.0
             print(f"  No sensitivity in NC metadata -- using default: {psd_hi:.0f} dB")
 
-        if "effort" in self.ds:
-            effort = self.ds["effort"].values
-            valid_data = effort != np.timedelta64(0, "ns")
-        else:
-            valid_data = ~np.all(np.isnan(self.psd), axis=1)
+        valid_data = ~self._zero_effort()
 
         # Broadband SPL per time step
         linear = np.power(10.0, self.psd / 10.0)
@@ -795,11 +941,7 @@ class HMDQualityChecker:
         expected = 60.0
 
         # Zero-effort mask
-        if "effort" in self.ds:
-            effort = self.ds["effort"].values
-            zero_effort = effort == np.timedelta64(0, "ns")
-        else:
-            zero_effort = np.all(np.isnan(self.psd), axis=1)
+        zero_effort = self._zero_effort()
 
         # Duty cycle detection
         self.duty_cycle = None
@@ -832,16 +974,17 @@ class HMDQualityChecker:
         dc_tol = (self.duty_cycle or {}).get("gap_tolerance", -1)
         for idx in gap_indices:
             gap_sec = dt[idx]
+            missing_sec = gap_sec - 60  # the minute before the gap has data
             if dc_dur > 0 and (dc_dur - dc_tol) <= gap_sec <= (dc_dur + dc_tol):
                 continue
             events.append(_QCEvent(
-                start_time=pd.Timestamp(self.times[idx]),
+                start_time=pd.Timestamp(self.times[idx]) + _ONE_MINUTE,
                 end_time=pd.Timestamp(self.times[idx + 1]),
                 freq_min_hz=float(self.freqs.min()),
                 freq_max_hz=float(self.freqs.max()),
                 test_name="gap_detection", issue_type="data_gap", flag=9,
-                severity=gap_sec, severity_unit="seconds",
-                description=f"Data gap of {gap_sec:.0f}s (not duty cycle)",
+                severity=missing_sec, severity_unit="seconds",
+                description=f"Data gap of {missing_sec:.0f}s (not duty cycle)",
             ))
 
         # Zero-effort rows
@@ -898,8 +1041,8 @@ class HMDQualityChecker:
 
         Calculates a rolling-window Modified Z-score using the median
         absolute deviation (MAD).  Also flags flat-line segments where
-        the rolling standard deviation drops below a fraction of the
-        overall standard deviation (controlled by min_var_factor).
+        the rolling standard deviation drops below a fraction of its typical
+        value in the deployment (controlled by min_var_factor).
         Called in parallel across bands from _run_t2_statistical().
         """
         n = len(ts)
@@ -914,9 +1057,13 @@ class HMDQualityChecker:
             win, center=True, min_periods=win // 2).median().clip(lower=0.1)
         scores = ((s - rolling_med) / rolling_mad).abs().values
         rolling_std = s.rolling(win, center=True, min_periods=win // 2).std()
-        overall_std = np.nanstd(ts[valid])
-        if overall_std > 0:
-            flat = rolling_std.values < (overall_std * min_var_factor)
+        # Typical variability of this deployment.  One very loud or dead period
+        # inflates the overall std, so the median rolling std caps it;
+        # otherwise normal data would look flat next to such a period.
+        varying = rolling_std[rolling_std > 1e-3]
+        if len(varying):
+            typical_std = min(np.nanstd(ts[valid]), varying.median())
+            flat = rolling_std.values < (typical_std * min_var_factor)
         return scores, flat
 
     def _run_t2_statistical(self):
@@ -1080,7 +1227,7 @@ class HMDQualityChecker:
         for start, stop, rise, last_band in found:
             self.events.append(_QCEvent(
                 start_time=times[start],
-                end_time=times[stop - 1],
+                end_time=times[stop - 1] + _ONE_MINUTE,
                 freq_min_hz=float(self.freqs.min()),
                 freq_max_hz=float(self.band_edges[1][last_band]),
                 test_name="tidal_flow_noise", issue_type="flow_noise", flag=3,
@@ -1111,11 +1258,7 @@ class HMDQualityChecker:
         offset_thresh = offset_thresholds[self.level_shift_sensitivity]
 
         n_times, n_bands = self.band_ts.shape
-        if "effort" in self.ds:
-            effort = self.ds["effort"].values
-            valid_data = effort != np.timedelta64(0, "ns")
-        else:
-            valid_data = ~np.all(np.isnan(self.psd), axis=1)
+        valid_data = ~self._zero_effort()
 
         band_vals = self.band_ts.copy()
         band_vals[~valid_data, :] = np.nan
@@ -1279,12 +1422,16 @@ class HMDQualityChecker:
         print("T7: Electronic noise detection")
         print("-" * 60)
 
+        if self.band_centers[-1] < 50 * self.band_centers[0]:
+            # Without both ends of the spectrum, ships and wind look the same
+            print("  Skipped: the frequency range is too narrow")
+            return
         band_ts, times = self._minute_grid()
         found = _find_electronic_noise(band_ts)
         for start, stop, rise in found:
             self.events.append(_QCEvent(
                 start_time=times[start],
-                end_time=times[stop - 1],
+                end_time=times[stop - 1] + _ONE_MINUTE,
                 freq_min_hz=float(self.freqs.min()),
                 freq_max_hz=float(self.freqs.max()),
                 test_name="electronic_noise", issue_type="electronic_noise",
@@ -1437,10 +1584,13 @@ class HMDQualityChecker:
             measurements_name=["test_name", "issue_type", "severity",
                                "severity_unit", "description"],
             measurements_parameters={
-                "sensitivity": self.sensitivity,
-                "level_shift_sensitivity": self.level_shift_sensitivity,
-                "min_event_duration_min": self.min_event_duration_min,
-                "rolling_window_hours": self.rolling_window_hours,
+                name: getattr(self, name) for name in (
+                    "sensitivity", "level_shift_sensitivity",
+                    "min_event_duration_min", "rolling_window_hours",
+                    "gap_tolerance_sec", "merge_gap_hours", "freq_range",
+                    "run_t0", "run_t1", "run_t2", "run_t3",
+                    "detect_tidal_noise", "tidal_min_reach_hz",
+                    "run_t5", "run_t6", "run_t7")
             },
         )
 
@@ -1452,6 +1602,7 @@ class HMDQualityChecker:
             start_sec = ev.start_time.timestamp()
             end_sec = ev.end_time.timestamp()
             rows.append({
+                "uuid": str(uuid.uuid4()),
                 "time_min_date": ev.start_time,
                 "time_max_date": ev.end_time,
                 "time_min_offset": start_sec,
@@ -1518,9 +1669,9 @@ class HMDQualityChecker:
         print(df_pt.groupby("test_name").size().to_string())
 
         print(f"\nMerged events: {len(df_m)}")
-        print(f"\nBy issue type:")
+        print("\nBy issue type:")
         print(df_m.groupby("issue_type").size().to_string())
-        print(f"\nBy flag:")
+        print("\nBy flag:")
         for val, label in [(3, "Suspect"), (4, "Fail"), (9, "Missing")]:
             n = (df_m["flag"] == val).sum()
             if n > 0:
@@ -1554,44 +1705,14 @@ class HMDQualityChecker:
             raise RuntimeError("Run .run() first.")
 
         fig, axes = plt.subplots(3, 1, figsize=(18, 14),
-                                 height_ratios=[3, 2, 1], sharex=True)
+                                 height_ratios=[3, 2, 1], sharex=True,
+                                 layout="constrained")
 
         # Panel 1: LTSA
         ax = axes[0]
-        # Average long records in time: the figure is under 3000 pixels wide
-        # and drawing every minute can take several GB of memory
-        step = int(np.ceil(len(self.times) / 3000))
-        starts = np.arange(0, len(self.times), step)
-        psd = self.psd
-        if step > 1:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", category=RuntimeWarning)
-                psd = np.array([np.nanmedian(self.psd[i:i + step], axis=0)
-                                for i in starts])
-        t_edges = mdates.date2num(pd.to_datetime(self.times[starts]))
-        im = ax.pcolormesh(t_edges, self.freqs, psd.T,
-                           vmin=db_range[0], vmax=db_range[1],
-                           cmap="viridis", shading="auto", rasterized=True)
-        ax.set_yscale("log")
-        ax.set_ylabel("Frequency (Hz)")
+        _draw_ltsa(ax, self.times, self.freqs, self.psd, db_range)
         ax.set_title("LTSA with QC Event Boxes")
-        cb = fig.colorbar(im, ax=ax, pad=0.01, aspect=30)
-        cb.set_label("PSD (dB re 1 uPa^2/Hz)")
-
-        colors = {3: ("orange", 0.35), 4: ("red", 0.45), 9: ("gray", 0.5)}
-        for ev in self.merged_events:
-            c, alpha = colors.get(ev.flag, ("blue", 0.3))
-            t0 = mdates.date2num(ev.start_time)
-            t1 = mdates.date2num(ev.end_time)
-            ax.add_patch(mpatches.Rectangle(
-                (t0, ev.freq_min_hz), t1 - t0,
-                ev.freq_max_hz - ev.freq_min_hz,
-                linewidth=1, edgecolor=c, facecolor=c, alpha=alpha))
-        ax.legend(handles=[
-            mpatches.Patch(facecolor="orange", alpha=0.5, label="Suspect (3)"),
-            mpatches.Patch(facecolor="red", alpha=0.5, label="Fail (4)"),
-            mpatches.Patch(facecolor="gray", alpha=0.5, label="Missing (9)"),
-        ], loc="upper right", fontsize=8)
+        _draw_boxes(ax, self.merged_events)
 
         # Panel 2: Band time series
         ax = axes[1]
@@ -1606,29 +1727,15 @@ class HMDQualityChecker:
         ax.set_title("Decidecade Band Levels (selection)")
 
         # Panel 3: Event timeline
-        ax = axes[2]
-        if self.events:
-            df = self.to_dataframe(merged=False)
-            test_names = df["test_name"].unique()
-            y_map = {name: i for i, name in enumerate(test_names)}
-            for _, row in df.iterrows():
-                c, _ = colors.get(row["flag"], ("blue", 0.3))
-                y = y_map[row["test_name"]]
-                t0 = mdates.date2num(row["start_time"])
-                t1 = mdates.date2num(row["end_time"])
-                ax.barh(y, t1 - t0, left=t0, height=0.6, color=c, alpha=0.7)
-            ax.set_yticks(list(y_map.values()))
-            ax.set_yticklabels(list(y_map.keys()), fontsize=8)
-        ax.set_title("Event Timeline by Test")
-        ax.set_ylabel("Test")
+        _draw_timeline(axes[2], self.events)
 
         axes[2].set_xlim(pd.Timestamp(self.times[0]),
                          pd.Timestamp(self.times[-1]))
-        axes[2].xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
-        axes[2].xaxis.set_major_locator(mdates.WeekdayLocator(interval=1))
-        fig.autofmt_xdate()
-        plt.tight_layout()
+        _format_dates(axes[2])
         if save_path:
             fig.savefig(save_path, dpi=150, bbox_inches="tight")
             print(f"Figure saved to {save_path}")
-        plt.show()
+        if plt.get_backend().lower() != "agg":
+            plt.show()
+        elif save_path:
+            plt.close(fig)

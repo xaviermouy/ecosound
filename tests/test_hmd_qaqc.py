@@ -1,12 +1,20 @@
 """Tests of the HMD QA/QC module on synthetic decidecade-like spectra."""
+import inspect
 from types import SimpleNamespace
 
+import fsspec
+import matplotlib
 import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+from click.testing import CliRunner
+
+matplotlib.use("Agg")
 
 from ecosound.core.measurement import Measurement
+from ecosound.soundscape.cli_qaqc import qaqc
+from ecosound.soundscape.hmd import HMD
 from ecosound.soundscape.hmd_qaqc import (
     HMDQualityChecker, _QCEvent, _merge_nearby_events)
 
@@ -30,10 +38,14 @@ def make_psd(seed=0):
     return psd
 
 
-def run_qc(psd, keep=None, **kwargs):
+def make_ds(psd):
     times = START + np.arange(N) * np.timedelta64(1, "m")
-    ds = xr.Dataset({"psd": (("time", "frequency"), psd)},
-                    coords={"time": times, "frequency": FREQS})
+    return xr.Dataset({"psd": (("time", "frequency"), psd)},
+                      coords={"time": times, "frequency": FREQS})
+
+
+def run_qc(psd, keep=None, **kwargs):
+    ds = make_ds(psd)
     if keep is not None:
         ds = ds.isel(time=keep)
     qc = HMDQualityChecker(SimpleNamespace(ds=ds), **kwargs)
@@ -180,3 +192,140 @@ def test_clean_deployment_exports_empty_file(tmp_path):
     assert len(loaded.data) == 0
     qc.plot_overview(save_path=str(tmp_path / "qc.png"))
     assert (tmp_path / "qc.png").exists()
+
+
+def test_extreme_period_does_not_make_good_data_look_flat():
+    for offset in (-40, 100):
+        psd = make_psd()
+        psd[4000:6000] += offset
+        for event in run_qc(psd, run_t3=False).events:
+            start, end = minutes(event)
+            assert start >= 3990 and end <= 6010, event
+
+
+def test_stuck_sensor_is_found():
+    psd = make_psd()
+    psd[4000:6000] = psd[4000]
+    events = run_qc(psd).merged_events
+    assert [e.issue_type for e in events] == ["sensor_failure"]
+    start, end = minutes(events[0])
+    assert 3990 <= start < end <= 6010
+
+
+@pytest.mark.parametrize("unit", ["timedelta", "seconds"])
+def test_zero_effort_is_no_data(unit):
+    psd = make_psd()
+    psd[5000:6000] = 0.0  # a number, not NaN, where nothing was recorded
+    effort = np.full(N, 60.0)
+    effort[5000:6000] = 0.0
+    if unit == "timedelta":
+        effort = effort.astype("timedelta64[s]").astype("timedelta64[ns]")
+    original = psd.copy()
+    ds = make_ds(psd).assign(effort=("time", effort))
+    qc = HMDQualityChecker(SimpleNamespace(ds=ds))
+    qc.run()
+    assert [(e.issue_type, minutes(e)) for e in qc.merged_events] == [
+        ("no_data", (5000, 6000))]
+    assert np.array_equal(ds.psd.values, original)
+
+
+def test_gap_event_covers_only_missing_minutes():
+    keep = np.r_[0:5000, 6000:N]
+    events = run_qc(make_psd(), keep=keep).merged_events
+    assert [(e.issue_type, minutes(e)) for e in events] == [
+        ("data_gap", (5000, 6000))]
+    assert events[0].severity == 1000 * 60
+
+
+def test_time_order_does_not_matter():
+    psd = add_electronic(make_psd(), 5000, 9000)
+    shuffled = np.random.default_rng(0).permutation(N)
+    assert run_qc(psd, keep=shuffled).merged_events == run_qc(psd).merged_events
+
+
+def test_unsuitable_data_are_reported():
+    psd = make_psd()
+    with pytest.raises(ValueError, match="No HMD data"):
+        run_qc(psd, freq_range=(30000, 40000))
+    with pytest.warns(UserWarning, match="one spectrum per minute"):
+        run_qc(psd, keep=slice(None, None, 10))
+    ds = make_ds(psd).assign_coords(
+        deployment=("time", np.where(np.arange(N) < 9000, "a", "b")))
+    with pytest.warns(UserWarning, match="several deployments"):
+        HMDQualityChecker(SimpleNamespace(ds=ds)).run()
+
+
+def write_deployment(folder):
+    folder.mkdir()
+    ds = make_ds(add_electronic(make_psd(), 5000, 9000))
+    ds.to_netcdf(folder / "deployment.nc", engine="h5netcdf")
+
+
+def test_command_line(tmp_path):
+    write_deployment(tmp_path / "nc")
+    out = tmp_path / "out"
+    cli = CliRunner()
+    result = cli.invoke(qaqc, ["run", str(tmp_path / "nc"), "-o", str(out)],
+                        catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    assert (out / "qc_overview.png").stat().st_size > 10000
+
+    events = Measurement()
+    events.from_netcdf(str(out / "qc_merged.nc"))
+    assert "electronic_noise" in set(events.data["issue_type"])
+    assert events.data["uuid"].nunique() == len(events.data) > 1
+
+    for extra in ([], ["--hmd", str(tmp_path / "nc")]):
+        png = tmp_path / f"plot{len(extra)}.png"
+        result = cli.invoke(qaqc, ["plot", str(out / "qc_merged.nc"),
+                                   "-o", str(png), *extra],
+                            catch_exceptions=False)
+        assert result.exit_code == 0, result.output
+        assert png.stat().st_size > 10000
+
+
+def test_command_line_input_errors(tmp_path):
+    cli = CliRunner()
+    result = cli.invoke(qaqc, ["run", str(tmp_path / "missing")])
+    assert result.exit_code != 0 and "does not exist" in result.output
+    result = cli.invoke(qaqc, ["run", "s3://bucket/folder"])
+    assert result.exit_code != 0 and "-o" in result.output
+
+
+def test_command_line_reads_urls(tmp_path):
+    fs = fsspec.filesystem("memory")
+    write_deployment(tmp_path / "nc")
+    fs.put(str(tmp_path / "nc" / "deployment.nc"), "/bucket/a/deployment.nc")
+    try:
+        result = CliRunner().invoke(
+            qaqc, ["run", "memory://bucket/a", "-o", str(tmp_path / "out"),
+                   "--no-plot"], catch_exceptions=False)
+    finally:
+        fs.rm("/bucket", recursive=True)
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "out" / "qc_merged.nc").exists()
+
+
+def test_more_files_than_xarray_keeps_open(tmp_path):
+    ds = make_ds(make_psd())
+    for i in range(40):
+        ds.isel(time=slice(i * 100, (i + 1) * 100)).to_netcdf(
+            tmp_path / f"{i:03d}.nc", engine="h5netcdf")
+    with xr.set_options(file_cache_maxsize=2):
+        hmd = HMD(use_dask=False, use_processes=True)
+        hmd.load_nc_files(str(tmp_path))
+        values = hmd.ds.psd.values
+    assert np.array_equal(values, ds.psd.values[:4000])
+
+
+def test_all_settings_are_saved(tmp_path):
+    path = str(tmp_path / "qc.nc")
+    qc = run_qc(add_electronic(make_psd(), 5000, 9000), tidal_min_reach_hz=50,
+                run_t3=False)
+    qc.to_measurement().to_netcdf(path)
+    saved = Measurement()
+    saved.from_netcdf(path)
+    settings = saved.metadata["measurements_parameters"].iloc[0]
+    public = set(inspect.signature(HMDQualityChecker).parameters) - {"hmd"}
+    assert public <= set(settings)
+    assert settings["tidal_min_reach_hz"] == 50 and not settings["run_t3"]

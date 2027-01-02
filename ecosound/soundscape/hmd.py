@@ -269,7 +269,8 @@ class HMD:
             data_vars='minimal',
             coords='minimal',
             compat='override',
-            lock=False if self.use_processes else None,
+            # Keep xarray's default lock: without it, reads fail with more files
+            # than its cache of 128 open files, because several threads read
         )
         if is_remote:
             open_kwargs['storage_options'] = storage_options
